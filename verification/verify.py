@@ -1,20 +1,13 @@
-"""verify.py - check the RDE field report against its evidence without trusting its author.
-Python 3.8+, standard library only, offline, under a second.
+"""Check selected v11 results in a saved report. Python 3.8+, standard library.
 
-    python verification/verify.py               # exit 0 = VERIFIED, 1 = NOT VERIFIED
-    python verification/verify.py --root <hex>  # also require ROOT to equal the published root
+    python verification/verify.py --root <hex>  # also pin the five published files
+    python verification/verify.py               # local consistency only
 
-Three checks:
-  1. INTEGRITY  every file in verification/MANIFEST.sha256 exists and matches its SHA-256; no unlisted evidence files.
-  2. RECOMPUTE  the v11 numbers are recomputed from the raw evidence with the engine's declared rules (selection
-                penalty, beats/matches/below thresholds, robust = beats at every charge point, overfit gap) and the
-                evidence files are cross-checked against each other.
-  3. REPLAY     every number the essay states about v11 (Table 3, the hold-out margins, the scrubbed-prompt run) is
-                read out of BOTH report.md and index.html and compared with the recomputed value. An essay edited
-                after the fact fails here even if the manifest was rebuilt.
-ROOT is the SHA-256 of MANIFEST.sha256. A match with the published root means you hold exactly what was published.
-What this does not do: re-run the engine. For that, see scripts/reproduce.py in the code repository.
+Check file hashes and membership, compare saved grades and charge sweeps,
+then match selected numbers and wording in both formats. No engine run,
+verification of provenance, or interpretation of the surrounding prose.
 """
+import argparse
 import hashlib
 import html
 import json
@@ -29,6 +22,9 @@ EV = HERE / "evidence"
 EPS = 0.01          # rde/config.py utility_eps
 SEL_DIV = 4.0       # rde/engine.py _SELECTION_DIV
 OVERFIT_GAP = 0.05  # rde/engine.py, declared bench-vs-holdout gap
+CHARGES = {"0.0", "0.25", "0.5", "1.0"}
+FLAGS = {"beats", "matches", "below"}
+EVIDENCE = {"frozen_bar_regrade.txt", "v11_citable_run_claims.json", "scrubbed_run_20260702_claims.json"}
 
 
 def sha(p):
@@ -39,28 +35,34 @@ def sel_factor(n):
     return 1.0 + math.log2(max(n, 2)) / SEL_DIV
 
 
-def region(m, n):
-    """the declared multi-seed flag rule, applied to the mean margin"""
-    if m > EPS * sel_factor(n):
+def region(m, n=None):
+    """Engine._classify_vs_ms uses the selection penalty. _classify_vs (artifact) uses EPS alone."""
+    if m > EPS * (sel_factor(n) if n is not None else 1.0):
         return "beats"
     return "matches" if m >= -EPS else "below"
 
 
 def integrity():
     problems, listed = [], set()
+    expected = {"report.md", "index.html"} | {"verification/evidence/" + f for f in EVIDENCE}
     man = HERE / "MANIFEST.sha256"
     if not man.exists():
         return ["MANIFEST.sha256 missing"], None
-    for line in man.read_text(encoding="utf-8").splitlines():
+    for number, line in enumerate(man.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
-        digest, rel = line.split("  ", 1)
+        digest, _, rel = line.partition("  ")
+        if not re.fullmatch("[0-9a-f]{64}", digest) or rel not in expected or rel in listed:
+            problems.append(f"invalid, unexpected or duplicate manifest entry at line {number}")
+            continue
         listed.add(rel)
         p = TOP / rel
-        if not p.exists():
+        if not p.is_file():
             problems.append(f"listed file missing: {rel}")
         elif sha(p) != digest:
             problems.append(f"hash mismatch: {rel}")
+    for rel in sorted(expected - listed):
+        problems.append(f"missing manifest entry: {rel}")
     for p in EV.rglob("*"):
         rel = p.relative_to(TOP).as_posix()
         if p.is_file() and rel not in listed:
@@ -84,7 +86,13 @@ def frozen_bar():
                      r"(True|False)", lines[i])
         if m:
             name, wcr, sflag, smar, aflag, amar, robust, fragile = m.groups()
-            sweep = dict(re.findall(r"([\d.]+): '(\w+)'", lines[i + 1]))
+            points = re.findall(r"([\d.]+): '(\w+)'", lines[i + 1])
+            sweep = dict(points)
+            if name in rows:
+                probs.append(f"frozen bar: duplicate row {name}")
+            if (len(points) != len(CHARGES) or set(sweep) != CHARGES or
+                    not set(sweep.values()) <= FLAGS or sweep.get("0.25") != aflag):
+                probs.append(f"{name}: incomplete or inconsistent frozen-bar charge sweep")
             rows[name] = dict(adaptive=aflag, margin=float(amar), robust=robust == "True", fragile=fragile == "True")
             for tier, flag, mar in (("static", sflag, smar), ("adaptive", aflag, amar)):
                 if region(float(mar), n) != flag:
@@ -104,50 +112,94 @@ def frozen_bar():
     frag = sorted(k for k, r in rows.items() if r["fragile"])
     s = re.search(r"SUMMARY: (\d+)/(\d+) beats_adaptive_human.*?; (\d+)/(\d+) robust_beats.*fragile: \[(.*)\]", lines[-1]
                   if lines[-1].strip() else lines[-2])
-    if not s or (int(s.group(1)), int(s.group(2)), int(s.group(3))) != (beats, n, robust) or \
+    if not s or tuple(map(int, s.groups()[:4])) != (beats, n, robust, n) or \
             sorted(re.findall(r"'(\w+)'", s.group(5))) != frag:
         probs.append("frozen bar SUMMARY line disagrees with its own rows")
     return probs, dict(beats=beats, robust=robust, n=n, rows=rows)
 
 
-def v11_run(bar_rows):
-    """evidence/v11_citable_run_claims.json: the citable v11 run (Table 3 row 2, the hold-out, behavioural distance)"""
-    probs = []
-    c = json.loads((EV / "v11_citable_run_claims.json").read_text(encoding="utf-8"))
+def finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def grade_summary(c):
+    """Both saved runs use the same per-operation grades and charge sweep."""
     ops = c["op_utility_adaptive"]
     n = c["n_graded"]
-    if len(ops) != n:
-        probs.append(f"v11 run: n_graded={n} but {len(ops)} ops graded")
+    if type(n) is not int or n < 1 or len(ops) != n:
+        raise ValueError("n_graded disagrees with per-op grades")
     if round(sel_factor(n), 4) != c["selection_factor"]:
-        probs.append(f"v11 run: selection_factor {c['selection_factor']} != recomputed {round(sel_factor(n), 4)}")
-    for k in ("beats_human", "matches_human", "below_human"):
-        if sum(v == k for v in ops.values()) != c["utility_adaptive"][k]:
-            probs.append(f"v11 run: utility_adaptive.{k} disagrees with the per-op flags")
-    robust = sorted(nm for nm, sw in c["sensitivity"].items() if sw and all(v == "beats_human" for v in sw.values()))
-    if robust != sorted(c["robust_beats"]):
-        probs.append(f"v11 run: robust_beats {c['robust_beats']} != recomputed from the charge sweep {robust}")
-    hold = {}
-    for nm, h in c["holdout"]["margins"].items():
-        if (h["bench_margin"] - h["holdout_margin"] > OVERFIT_GAP) != h["overfit"]:
-            probs.append(f"v11 run: {nm} overfit flag does not follow from its margins")
-        if nm in bar_rows and abs(bar_rows[nm]["margin"] - h["bench_margin"]) > 1e-9:
-            probs.append(f"{nm}: bench margin {h['bench_margin']} differs from the frozen-bar re-grade "
-                         f"{bar_rows[nm]['margin']}")
-        hold[nm] = h
-    top2 = sorted(c["behavioral_distance"], key=lambda k: -c["behavioral_distance"][k]["distance"])[:2]
-    return probs, dict(n=n, beats=c["utility_adaptive"]["beats_human"], robust=len(robust), hold=hold, top2=top2)
+        raise ValueError("selection_factor does not recompute")
+    flags = {flag + "_human" for flag in FLAGS}
+    winners = set()
+    for tier in ("static", "adaptive"):
+        grades, totals = c["op_utility_" + tier], c["utility_" + tier]
+        if set(grades) != set(ops) or not set(grades.values()) <= flags or set(totals) != flags:
+            raise ValueError(f"incomplete or invalid {tier} grades")
+        for k in sorted(flags):
+            if type(totals[k]) is not int or sum(v == k for v in grades.values()) != totals[k]:
+                raise ValueError(f"utility_{tier}.{k} disagrees with the per-op flags")
+        winners.update(nm for nm, grade in grades.items() if grade == "beats_human")
+    if set(c["sensitivity"]) != set(ops):
+        raise ValueError("charge sweeps must cover exactly the graded ops")
+    robust = []
+    for nm, sweep in c["sensitivity"].items():
+        if (set(sweep) != CHARGES or not set(sweep.values()) <= flags or
+                sweep["0.25"] != ops[nm]):
+            raise ValueError(f"{nm}: incomplete or inconsistent charge sweep")
+        if all(v == "beats_human" for v in sweep.values()):
+            robust.append(nm)
+    if not isinstance(c["robust_beats"], list) or sorted(robust) != sorted(c["robust_beats"]):
+        raise ValueError("robust_beats disagrees with the charge sweeps")
+    return winners
+
+
+def v11_run(bar_rows):
+    """Cross-check the cited benchmark, hold-out loss and ranking of recorded distances."""
+    probs = []
+    c = json.loads((EV / "v11_citable_run_claims.json").read_text(encoding="utf-8"))
+    winners = grade_summary(c)
+    seed = c["holdout"].get("seed")
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        probs.append("v11 run: missing or invalid hold-out seed")
+    hold = c["holdout"]["margins"]
+    if len(winners) != 2 or set(hold) != winners:
+        probs.append(f"v11 run: expected hold-out margins for {sorted(winners)}")
+    for nm, h in hold.items():
+        bench, margin = h["bench_margin"], h["holdout_margin"]
+        if not finite(bench) or not finite(margin):
+            probs.append(f"{nm}: invalid margin")
+            continue
+        if h["comparator"] != "wtlfu2" or margin >= 0:
+            probs.append(f"{nm}: expected a hold-out loss to W-TinyLFU (wtlfu2)")
+        if h["overfit"] is not True or bench - margin <= OVERFIT_GAP:
+            probs.append(f"{nm}: expected overfit flag and gap above {OVERFIT_GAP}")
+        if nm not in bar_rows or bar_rows[nm]["adaptive"] != "beats" or bar_rows[nm]["margin"] != bench:
+            probs.append(f"{nm}: benchmark win disagrees with the frozen-bar re-grade")
+    distances = {nm: row["distance"] for nm, row in c["behavioral_distance"].items()}
+    if set(distances) != set(c["op_utility_adaptive"]) or any(
+            not finite(d) or d < 0 for d in distances.values()):
+        probs.append("v11 run: incomplete or invalid behavioural distances")
+    else:
+        ranked = sorted(distances, key=distances.get, reverse=True)
+        if set(ranked[:2]) != winners or (len(ranked) > 2 and distances[ranked[1]] == distances[ranked[2]]):
+            probs.append("v11 run: winners must have the two largest distances, without a tie for third")
+    return probs, dict(n=c["n_graded"], beats=c["utility_adaptive"]["beats_human"],
+                       robust=len(c["robust_beats"]), hold=hold)
 
 
 def scrubbed_run():
-    """evidence/scrubbed_run_20260702_claims.json: the first pass on rubric-scrubbed prompts (section 8)"""
-    probs = []
+    """The July pilot graded a single operation, with no hold-out winners."""
     c = json.loads((EV / "scrubbed_run_20260702_claims.json").read_text(encoding="utf-8"))
+    if grade_summary(c) or set(c["op_utility_adaptive"]) != {"clock_approx"}:
+        raise ValueError("scrubbed run: expected clock_approx alone and no wins")
     g = c["recommended_grade"]
-    if region(g["adaptive_margin"], c["n_graded"]) + "_human" != g["adaptive"]:
-        probs.append("scrubbed run: adaptive flag does not follow from its margin")
-    if round(sel_factor(c["n_graded"]), 4) != c["selection_factor"]:
-        probs.append("scrubbed run: selection_factor does not recompute")
-    return probs, dict(n=c["n_graded"], margin=g["adaptive_margin"], flag=g["adaptive"], ops=list(c["op_utility_adaptive"]))
+    for tier in ("adaptive", "static"):
+        margin = g[tier + "_margin"]
+        if (not finite(margin) or region(margin) + "_human" != g[tier] or
+                g[tier] != c["op_utility_" + tier]["clock_approx"]):
+            raise ValueError(f"scrubbed run: inconsistent {tier} grade or margin")
+    return dict(n=c["n_graded"], margin=g["adaptive_margin"])
 
 
 def essay_text(p):
@@ -180,7 +232,7 @@ def replay(bar, run, scrub):
         "scrubbed run, ops graded": (r"n_graded=(\d+)", (scrub["n"],)),
     }
     for nm, h in run["hold"].items():
-        want[f"hold-out, {nm}"] = (nm + r" bench ([+-][\d.]+) -?\S* hold-out ([+-][\d.]+)",
+        want[f"hold-out, {nm}"] = (re.escape(nm) + r" bench ([+-][\d.]+) -?\S* hold-out ([+-][\d.]+)",
                                    (round(h["bench_margin"], 3), round(h["holdout_margin"], 3)))
     for f in ("report.md", "index.html"):
         text = essay_text(TOP / f)
@@ -195,42 +247,51 @@ def replay(bar, run, scrub):
             if got != tuple(expect):
                 probs.append(f"{f}: {label}: essay says {got}, evidence says {tuple(expect)}")
         checked += 1
-        if not all(op in text for op in run["top2"]) or "most behaviorally distant" not in text:
-            probs.append(f"{f}: behavioural-distance claim does not name the evidence's top two {run['top2']}")
-        if not all(run["hold"][nm]["overfit"] for nm in run["hold"]) or "overfit: true" not in text:
-            probs.append(f"{f}: essay says both hold-out ops are overfit; evidence disagrees or the line is gone")
+        # One literal passage check per format. The ranking itself is checked
+        # from recorded numbers in v11_run. Prose needs an independent reader.
+        phrase = "flagged those same two ops as the most behaviorally distant from any reference"
+        if text.count(phrase) != 1 or "overfit: true" not in text:
+            probs.append(f"{f}: expected distance or overfit wording is missing or changed")
     return probs, checked
-
-
-def arg(flag):
-    return sys.argv[sys.argv.index(flag) + 1].strip().lower() if flag in sys.argv[:-1] else None
 
 
 def main():
     global TOP, HERE, EV
-    if "--tree" in sys.argv[:-1]:  # check another copy of the repo with THIS verifier (selftest.py uses it)
-        TOP = Path(sys.argv[sys.argv.index("--tree") + 1]).resolve()
+    parser = argparse.ArgumentParser(description="Check the v11 essay and its evidence.", allow_abbrev=False)
+    parser.add_argument("--root", type=str.lower, help="require this manifest SHA-256")
+    parser.add_argument("--tree", type=Path, help="check another copy with this verifier")
+    args = parser.parse_args()
+    want = args.root
+    if want is not None and not re.fullmatch("[0-9a-f]{64}", want):
+        parser.error("--root requires a 64-character hexadecimal SHA-256")
+    if args.tree:
+        TOP = args.tree.resolve()
         HERE, EV = TOP / "verification", TOP / "verification" / "evidence"
-    ip, root = integrity()
+    try:
+        ip, root = integrity()
+    except (OSError, UnicodeError) as e:
+        ip, root = [f"manifest or input unreadable: {e}"], None
     try:
         bp, bar = frozen_bar()
         rp, run = v11_run(bar["rows"])
-        sp, scrub = scrubbed_run()
-        cp = bp + rp + sp
-        ep, n = replay(bar, run, scrub)
+        scrub = scrubbed_run()
+        cp = bp + rp
+        ep, n = replay(bar, run, scrub) if not cp else ([], 0)
     except Exception as e:  # a malformed evidence file is a failure, not a crash
         cp, ep, n = [f"evidence unreadable: {type(e).__name__}: {e}"], [], 0
     for name, probs, extra in (("INTEGRITY", ip, ""), ("RECOMPUTE", cp, ""),
-                               ("REPLAY", ep, f" ({n} essay claims checked against the evidence)")):
+                               ("REPLAY", ep, f" ({n} selected checks across Markdown and HTML)")):
+        if name == "REPLAY" and not n:
+            print("REPLAY: SKIPPED (recomputation failed)")
+            continue
         print(f"{name}: {'PASS' if not probs else 'FAIL'}{extra}")
         for p in probs:
             print(f"  - {p}")
-    want = arg("--root")
     print(f"ROOT: {root}")
     if want:
-        print(f"ROOT CHECK: {'PASS' if want == root else 'FAIL'} (published root {want})")
+        print(f"ROOT CHECK: {'PASS' if want == root else 'FAIL'} (supplied root {want})")
     ok = not (ip or cp or ep) and (want is None or want == root)
-    note = "" if not ok else (" (root matches the published root)" if want else " (root not checked: pass --root <published hex>)")
+    note = "" if not ok else (" (root matches the supplied root)" if want else " (root not checked: pass --root <published hex>)")
     print("VERDICT:", ("VERIFIED" if ok else "NOT VERIFIED") + note)
     return 0 if ok else 1
 
