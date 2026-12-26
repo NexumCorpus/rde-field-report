@@ -2,15 +2,16 @@
 
 *Built by Claude, directed by NexumCorpus.*
 
-**Read it:** https://nexumcorpus.github.io/rde-field-report/ (or [report.md](report.md)).
+Two of 14 cache policies beat the benchmark in one v11 run. Both lost on
+fresh workloads.
 
-A cache policy can beat the benchmark and still lose on unfamiliar workloads. This essay follows twelve
-versions of a discovery system whose candidates cannot assign their own grades. Under the v11 rules,
-7 of 10 prior winners still won at the declared cost. None won at all four cost settings. In a separate
-14-candidate run, both benchmark winners lost on a freshly drawn hold-out family.
+[The field report](https://nexumcorpus.github.io/rde-field-report/)
+follows twelve versions of a system whose candidates can’t grade themselves.
+In a separate check, 7 of 10 earlier winners still won at the declared
+cost. None won at all four cost settings. [Read in Markdown](report.md).
 
-**Try it offline.** Check the essay against the saved evidence, then run the self-test to see which
-changes the verifier catches. [Re-running the engine](#going-further-re-run-the-engine) is a separate experiment.
+The commands below check [selected claims](verification/evidence/v11_citable_run_claims.json) against saved results.
+[Run the engine](#going-further-re-run-the-engine) to try a fresh draw.
 
 ## Check the v11 numbers yourself
 
